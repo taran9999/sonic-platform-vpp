@@ -1,0 +1,622 @@
+From: SONiC-VPP maintainers
+Subject: [PATCH] acl: match masked DSCP on IPv4 TOS and IPv6 Traffic Class
+
+Keep the fixed 48-byte tuple ABI. Store packet DSCP in l4_flags bits 2-7
+and apply dscp/dscp_mask in the complete hash collision and linear matchers.
+Reject reflection with DSCP-qualified policies because session keys do
+not include DSCP; never let an older session bypass such a policy.
+
+diff --git a/src/plugins/acl/CMakeLists.txt b/src/plugins/acl/CMakeLists.txt
+index c4b78dd..2dfd831 100644
+--- a/src/plugins/acl/CMakeLists.txt
++++ b/src/plugins/acl/CMakeLists.txt
+@@ -38,6 +38,7 @@ add_vpp_plugin(acl
+   fa_node.h
+   public_inlines.h
+   outer_vlan.h
++  dscp.h
+   types.h
+   hash_lookup_types.h
+   lookup_context.h
+diff --git a/src/plugins/acl/acl.c b/src/plugins/acl/acl.c
+index b00fd8e..339dcaa 100644
+--- a/src/plugins/acl/acl.c
++++ b/src/plugins/acl/acl.c
+@@ -185,6 +185,8 @@ acl_print_acl_x (acl_vector_print_func_t vpr, vlib_main_t * vm,
+       if (r->outer_vlan_id_mask)
+         out0 = format (out0, " outer-vlan %u mask 0x%x",
+                        r->outer_vlan_id, r->outer_vlan_id_mask);
++      if (r->dscp_mask)
++        out0 = format (out0, " dscp %u mask 0x%x", r->dscp, r->dscp_mask);
+       out0 = format (out0, "\n");
+       vpr (vm, out0);
+     }
+@@ -363,6 +365,8 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+       if ((ntohs (rules[i].outer_vlan_id) |
+            ntohs (rules[i].outer_vlan_id_mask)) & ~0xfff)
+         return VNET_API_ERROR_INVALID_VALUE;
++      if ((rules[i].dscp | rules[i].dscp_mask) & ~0x3f)
++        return VNET_API_ERROR_INVALID_VALUE;
+       if (rules[i].is_permit == 3 &&
+ 	  ((ntohl (rules[i].mirror_action) >> ACL_MIRROR_FLAGS_SHIFT) &
+ 	   ~ACL_MIRROR_F_DEFERRED))
+@@ -414,15 +418,17 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+ 	(rules[i].is_permit == 3) ? ntohl (rules[i].mirror_action) : 0;
+       r->outer_vlan_id_mask = ntohs (rules[i].outer_vlan_id_mask);
+       r->outer_vlan_id = ntohs (rules[i].outer_vlan_id) & r->outer_vlan_id_mask;
++      r->dscp_mask = rules[i].dscp_mask;
++      r->dscp = rules[i].dscp & r->dscp_mask;
+     }
+ 
+-  /* Session keys omit VLAN metadata. Refuse reflect+VLAN combinations
+-   * within this ACL and every context affected by a replacement, before
+-   * freeing the old rules or changing any live policy. */
++  /* Session keys omit VLAN and DSCP metadata. Refuse reflect combined
++   * with either qualifier within this ACL and every context affected by
++   * a replacement, before freeing the old rules or changing live policy. */
+   u32 *one_acl = 0;
+   vec_add1 (one_acl, *acl_list_index);
+   int conflict = acl_check_vlan_reflect_conflict (am, one_acl,
+-    *acl_list_index, acl_new_rules, 0, 0);
++    *acl_list_index, acl_new_rules, 0, 0, 0);
+   vec_free (one_acl);
+   if (!conflict && *acl_list_index < vec_len (am->lc_index_vec_by_acl))
+     {
+@@ -432,7 +438,7 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+           acl_lookup_context_t *ctx =
+             pool_elt_at_index (am->acl_lookup_contexts, *lc_index);
+           conflict = acl_check_vlan_reflect_conflict (am, ctx->acl_indices,
+-            *acl_list_index, acl_new_rules, 0, 0);
++            *acl_list_index, acl_new_rules, 0, 0, 0);
+           if (conflict)
+             break;
+         }
+@@ -709,7 +715,7 @@ acl_interface_set_inout_acl_list (acl_main_t * am, u32 sw_if_index,
+     seen_acl_bitmap = clib_bitmap_set (seen_acl_bitmap, *pacln, 1);
+   }
+ 
+-  rv = acl_check_vlan_reflect_conflict (am, vec_acl_list_index, ~0, 0, 0, 0);
++  rv = acl_check_vlan_reflect_conflict (am, vec_acl_list_index, ~0, 0, 0, 0, 0);
+   if (rv)
+     goto done;
+ 
+@@ -1950,9 +1956,9 @@ static void
+ 
+ 
+           /* Validate both directions before either binding is mutated. */
+-          rv = acl_check_vlan_reflect_conflict (am, out_acl_vec, ~0, 0, 0, 0);
++          rv = acl_check_vlan_reflect_conflict (am, out_acl_vec, ~0, 0, 0, 0, 0);
+           if (!rv)
+-            rv = acl_check_vlan_reflect_conflict (am, in_acl_vec, ~0, 0, 0, 0);
++            rv = acl_check_vlan_reflect_conflict (am, in_acl_vec, ~0, 0, 0, 0, 0);
+           if (!rv)
+             {
+ 	  rv =
+@@ -1991,6 +1997,8 @@ copy_acl_rule_to_api_rule (vl_api_acl_rule_t * api_rule, acl_rule_t * r)
+   api_rule->in_sw_if_index = htonl (r->in_sw_if_index);
+   api_rule->outer_vlan_id = htons (r->outer_vlan_id);
+   api_rule->outer_vlan_id_mask = htons (r->outer_vlan_id_mask);
++  api_rule->dscp = r->dscp;
++  api_rule->dscp_mask = r->dscp_mask;
+ }
+ 
+ static void
+diff --git a/src/plugins/acl/acl.h b/src/plugins/acl/acl.h
+index b723bfe..bd018fd 100644
+--- a/src/plugins/acl/acl.h
++++ b/src/plugins/acl/acl.h
+@@ -390,7 +390,8 @@ int acl_check_vlan_reflect_conflict (acl_main_t *am, u32 *acl_indices,
+                                    u32 replacing_index,
+                                    acl_rule_t *replacing_rules,
+                                    u8 *has_outer_vlan_rules,
+-                                   u8 *has_in_ports_rules);
++                                   u8 *has_in_ports_rules,
++                                   u8 *has_dscp_rules);
+ 
+ typedef enum {
+   ACL_FA_REQ_SESS_RESCHEDULE = 0,
+diff --git a/src/plugins/acl/acl_types.api b/src/plugins/acl/acl_types.api
+index 7b52c80..c58be3c 100644
+--- a/src/plugins/acl/acl_types.api
++++ b/src/plugins/acl/acl_types.api
+@@ -101,6 +101,14 @@ typedef acl_rule
+  */
+   u16 outer_vlan_id;
+   u16 outer_vlan_id_mask;
++/*
++ * Match the 6-bit DSCP in IPv4 TOS / IPv6 Traffic Class. Values and
++ * masks are 0..63; mask 0 matches any DSCP. ECN bits never participate.
++ * Stateful reflection cannot be combined with DSCP matches in a lookup
++ * context because the session key does not include DSCP.
++ */
++  u8 dscp;
++  u8 dscp_mask;
+ };
+ 
+ 
+diff --git a/src/plugins/acl/dataplane_node.c b/src/plugins/acl/dataplane_node.c
+index 6266718..20d9329 100644
+--- a/src/plugins/acl/dataplane_node.c
++++ b/src/plugins/acl/dataplane_node.c
+@@ -382,11 +382,12 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+       lc_index0 = is_input ?
+         am->input_lc_index_by_sw_if_index[sw_if_index[0]] :
+         am->output_lc_index_by_sw_if_index[sw_if_index[0]];
+-      /* Existing sessions may predate the addition of a VLAN qualifier.
+-       * VLAN-sensitive contexts cannot reflect, and must always classify
+-       * the packet rather than trust a VLAN-blind cached session. */
++      /* Existing sessions may predate the addition of a VLAN or DSCP
++       * qualifier. Those contexts cannot reflect, and must always classify
++       * the packet rather than trust a qualifier-blind cached session. */
+       int use_cached_session = with_stateful_datapath &&
+-        !am->acl_lookup_contexts[lc_index0].has_outer_vlan_rules;
++        !am->acl_lookup_contexts[lc_index0].has_outer_vlan_rules &&
++        !am->acl_lookup_contexts[lc_index0].has_dscp_rules;
+ 
+       next[0] = 0;		/* drop by default */
+ 
+diff --git a/src/plugins/acl/dscp.h b/src/plugins/acl/dscp.h
+new file mode 100644
+index 0000000..56120b0
+--- /dev/null
++++ b/src/plugins/acl/dscp.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#ifndef included_acl_dscp_h
++#define included_acl_dscp_h
++
++#include <vnet/ip/ip4_packet.h>
++#include <vnet/ip/ip6_packet.h>
++
++static_always_inline void
++acl_fill_dscp (vlib_buffer_t *b, int is_ip6, int l3_offset, fa_5tuple_t *tuple)
++{
++  u8 dscp;
++
++  if (is_ip6)
++    {
++      ip6_header_t *ip6 = vlib_buffer_get_current (b) + l3_offset;
++      dscp = ip6_dscp_network_order (ip6);
++    }
++  else
++    {
++      ip4_header_t *ip4 = vlib_buffer_get_current (b) + l3_offset;
++      dscp = ip4_header_get_dscp (ip4);
++    }
++  tuple->l4.l4_flags &= (u8) ~FA_SK_L4_DSCP_MASK;
++  tuple->l4.l4_flags |= (dscp << FA_SK_L4_DSCP_SHIFT) & FA_SK_L4_DSCP_MASK;
++}
++
++static_always_inline int
++acl_match_dscp (acl_rule_t *r, fa_5tuple_t *tuple)
++{
++  u8 pkt_dscp;
++
++  if (!r->dscp_mask)
++    return 1;
++  pkt_dscp = (tuple->l4.l4_flags >> FA_SK_L4_DSCP_SHIFT) & 0x3f;
++  return ((pkt_dscp ^ r->dscp) & r->dscp_mask) == 0;
++}
++
++#endif
+diff --git a/src/plugins/acl/fa_node.h b/src/plugins/acl/fa_node.h
+index 2ef78ce..79470e1 100644
+--- a/src/plugins/acl/fa_node.h
++++ b/src/plugins/acl/fa_node.h
+@@ -51,6 +51,12 @@ typedef enum {
+   FA_SK_L4_FLAG_IS_SLOWPATH = (1 << 1),
+ } fa_session_l4_key_l4_flags_t;
+ 
++/* Packet DSCP occupies l4_flags bits 2-7. Not part of the hash key;
++ * single_rule_match_5tuple() applies the full mask. Bits 0-1 remain
++ * FA_SK_L4_FLAG_IS_INPUT / IS_SLOWPATH. */
++#define FA_SK_L4_DSCP_SHIFT 2
++#define FA_SK_L4_DSCP_MASK  (0x3fU << FA_SK_L4_DSCP_SHIFT)
++
+ typedef union {
+   u64 as_u64;
+   struct {
+diff --git a/src/plugins/acl/hash_lookup.c b/src/plugins/acl/hash_lookup.c
+index 2b388fd..d80c83a 100644
+--- a/src/plugins/acl/hash_lookup.c
++++ b/src/plugins/acl/hash_lookup.c
+@@ -976,7 +976,9 @@ make_mask_and_match_from_rule(fa_5tuple_t *mask, acl_rule_t *r, hash_ace_info_t
+    * VLAN-qualified rules deliberately share the ordinary IP/L4 key;
+    * every candidate goes through single_rule_match_5tuple(), which checks
+    * the full VLAN ID/mask in the original tuple. The temporary hash key
+-   * overwrites its packet-only VLAN alias with mask_type_index_lsb. */
++   * overwrites its packet-only VLAN alias with mask_type_index_lsb.
++   * DSCP uses l4_flags bits 2-7 the same way: those bits stay out of the
++   * hash mask, and the collision verifier applies dscp/dscp_mask. */
+ 
+   /*
+    * Ingress interface match. lsb_of_sw_if_index is already filled from
+diff --git a/src/plugins/acl/lookup_context.c b/src/plugins/acl/lookup_context.c
+index 6fe6042..8afa179 100644
+--- a/src/plugins/acl/lookup_context.c
++++ b/src/plugins/acl/lookup_context.c
+@@ -106,6 +106,7 @@ static int acl_plugin_get_lookup_context_index (u32 acl_user_id, u32 val1, u32 v
+   acontext->user_val2 = val2;
+   acontext->has_outer_vlan_rules = 0;
+   acontext->has_in_ports_rules = 0;
++  acontext->has_dscp_rules = 0;
+ 
+   u32 new_context_id = acontext - am->acl_lookup_contexts;
+   vec_add1(am->acl_users[acl_user_id].lookup_contexts, new_context_id);
+@@ -210,9 +211,10 @@ acl_check_vlan_reflect_conflict (acl_main_t *am, u32 *acl_indices,
+                                u32 replacing_index,
+                                acl_rule_t *replacing_rules,
+                                u8 *has_outer_vlan_rules,
+-                               u8 *has_in_ports_rules)
++                               u8 *has_in_ports_rules,
++                               u8 *has_dscp_rules)
+ {
+-  u8 has_vlan = 0, has_reflect = 0, has_in_ports = 0;
++  u8 has_vlan = 0, has_reflect = 0, has_in_ports = 0, has_dscp = 0;
+   u32 *acl_index;
+   vec_foreach (acl_index, acl_indices)
+     {
+@@ -227,13 +229,16 @@ acl_check_vlan_reflect_conflict (acl_main_t *am, u32 *acl_indices,
+           has_vlan |= r->outer_vlan_id_mask != 0;
+           has_reflect |= r->is_permit == 2;
+           has_in_ports |= r->in_sw_if_index != 0;
++          has_dscp |= r->dscp_mask != 0;
+         }
+     }
+   if (has_outer_vlan_rules)
+     *has_outer_vlan_rules = has_vlan;
+   if (has_in_ports_rules)
+     *has_in_ports_rules = has_in_ports;
+-  return has_vlan && has_reflect ? VNET_API_ERROR_UNSUPPORTED : 0;
++  if (has_dscp_rules)
++    *has_dscp_rules = has_dscp;
++  return (has_vlan || has_dscp) && has_reflect ? VNET_API_ERROR_UNSUPPORTED : 0;
+ }
+ 
+ static int acl_plugin_set_acl_vec_for_context (u32 lc_index, u32 *acl_list)
+@@ -273,10 +278,11 @@ static int acl_plugin_set_acl_vec_for_context (u32 lc_index, u32 *acl_list)
+     seen_acl_bitmap = clib_bitmap_set (seen_acl_bitmap, *pacln, 1);
+   }
+ 
+-  u8 has_outer_vlan_rules = 0, has_in_ports_rules = 0;
++  u8 has_outer_vlan_rules = 0, has_in_ports_rules = 0, has_dscp_rules = 0;
+   rv = acl_check_vlan_reflect_conflict (am, acl_list, ~0, 0,
+                                       &has_outer_vlan_rules,
+-                                      &has_in_ports_rules);
++                                      &has_in_ports_rules,
++                                      &has_dscp_rules);
+   if (rv)
+     goto done;
+ 
+@@ -285,6 +291,7 @@ static int acl_plugin_set_acl_vec_for_context (u32 lc_index, u32 *acl_list)
+   acontext->acl_indices = vec_dup(acl_list);
+   acontext->has_outer_vlan_rules = has_outer_vlan_rules;
+   acontext->has_in_ports_rules = has_in_ports_rules;
++  acontext->has_dscp_rules = has_dscp_rules;
+ 
+   unapply_acl_vec(lc_index, old_acl_vector);
+   unlock_acl_vec(lc_index, old_acl_vector);
+@@ -311,7 +318,8 @@ void acl_plugin_lookup_context_notify_acl_change(u32 acl_num)
+             pool_elt_at_index (am->acl_lookup_contexts, *lc_index);
+           acl_check_vlan_reflect_conflict (am, ctx->acl_indices, ~0, 0,
+                                          &ctx->has_outer_vlan_rules,
+-                                         &ctx->has_in_ports_rules);
++                                         &ctx->has_in_ports_rules,
++                                         &ctx->has_dscp_rules);
+         }
+     }
+   if (acl_plugin_acl_exists(acl_num)) {
+diff --git a/src/plugins/acl/lookup_context.h b/src/plugins/acl/lookup_context.h
+index 322f483..914310e 100644
+--- a/src/plugins/acl/lookup_context.h
++++ b/src/plugins/acl/lookup_context.h
+@@ -30,6 +30,8 @@ typedef struct {
+   u8 has_outer_vlan_rules;
+   /* Only ingress IN_PORTS needs a bridged child's parent identity. */
+   u8 has_in_ports_rules;
++  /* DSCP rules use TOS/TC bits absent from the stateful session key. */
++  u8 has_dscp_rules;
+ } acl_lookup_context_t;
+ 
+ void acl_plugin_lookup_context_notify_acl_change(u32 acl_num);
+diff --git a/src/plugins/acl/public_inlines.h b/src/plugins/acl/public_inlines.h
+index 90ee553..70eb55d 100644
+--- a/src/plugins/acl/public_inlines.h
++++ b/src/plugins/acl/public_inlines.h
+@@ -13,6 +13,7 @@
+ #include "fa_node.h"
+ #include "hash_lookup_private.h"
+ #include "outer_vlan.h"
++#include "dscp.h"
+ 
+ #include "exported_types.h"
+ 
+@@ -220,6 +221,8 @@ acl_fill_5tuple (acl_main_t * am, u32 sw_if_index0, u32 lc_index,
+   acl_lookup_context_t *ctx = pool_elt_at_index (am->acl_lookup_contexts, lc_index);
+   if (PREDICT_FALSE (ctx->has_outer_vlan_rules))
+     acl_fill_outer_vlan (b0, is_input, is_l2_path, p5tuple_pkt);
++  if (PREDICT_FALSE (ctx->has_dscp_rules))
++    acl_fill_dscp (b0, is_ip6, l3_offset, p5tuple_pkt);
+   if (PREDICT_FALSE (is_input && ctx->has_in_ports_rules))
+     p5tuple_pkt->pkt.is_bridged_subif = acl_is_bridged_subif (sw_if_index0);
+ }
+@@ -322,7 +325,8 @@ single_acl_match_5tuple (acl_main_t * am, u32 acl_index, fa_5tuple_t * pkt_5tupl
+        */
+ 
+       if (!acl_match_in_interface (r, pkt_5tuple) ||
+-          !acl_match_outer_vlan (r, pkt_5tuple))
++          !acl_match_outer_vlan (r, pkt_5tuple) ||
++          !acl_match_dscp (r, pkt_5tuple))
+ 	{
+ 	  continue;
+ 	}
+@@ -504,7 +508,8 @@ single_rule_match_5tuple (acl_rule_t * r, int is_ip6, fa_5tuple_t * pkt_5tuple)
+    * received on any interface.
+    */
+   if (!acl_match_in_interface (r, pkt_5tuple) ||
+-      !acl_match_outer_vlan (r, pkt_5tuple))
++      !acl_match_outer_vlan (r, pkt_5tuple) ||
++      !acl_match_dscp (r, pkt_5tuple))
+     {
+       return 0;
+     }
+diff --git a/src/plugins/acl/types.h b/src/plugins/acl/types.h
+index 2db3d68..8978314 100644
+--- a/src/plugins/acl/types.h
++++ b/src/plugins/acl/types.h
+@@ -36,6 +36,8 @@ typedef struct
+   u32 mirror_action;
+   u16 outer_vlan_id;
+   u16 outer_vlan_id_mask;
++  u8 dscp;
++  u8 dscp_mask;
+ } acl_rule_t;
+ 
+ 
+diff --git a/test/test_acl_dscp.py b/test/test_acl_dscp.py
+new file mode 100644
+index 0000000..b5aa894
+--- /dev/null
++++ b/test/test_acl_dscp.py
+@@ -0,0 +1,241 @@
++#!/usr/bin/env python3
++"""Masked DSCP match on IPv4 TOS and IPv6 Traffic Class."""
++
++import os
++import unittest
++
++from scapy.layers.inet import IP, UDP
++from scapy.layers.inet6 import IPv6, IPv6ExtHdrFragment
++from scapy.layers.l2 import Ether
++from scapy.packet import Raw
++
++from asfframework import VppTestRunner
++from config import config
++from framework import VppTestCase
++
++
++@unittest.skipIf("acl" in config.excluded_plugins, "Exclude ACL plugin tests")
++class TestAclDscp(VppTestCase):
++    """DSCP-qualified ACLs on hash and linear lookup."""
++
++    vpp_worker_count = 0
++    extra_vpp_plugin_config = ["plugin acl_plugin.so { enable }"]
++
++    @classmethod
++    def setUpClass(cls):
++        if not cls.cpus:
++            cls.assign_cores([[min(os.sched_getaffinity(0))]])
++        super().setUpClass()
++
++    def setUp(self):
++        super().setUp()
++        self.api = self.vapi.papi
++        self.stats = self.statistics
++        self.bridge_domains = set()
++        self.bridged_interfaces = set()
++        self.bound_interfaces = set()
++        self.acls = set()
++        self.created_pg_interfaces = []
++        self.cleaning = False
++        self.cleaned = False
++        self.addCleanup(self.cleanup_config)
++        self.create_pg_interfaces(range(2))
++        self.created_pg_interfaces = list(self.pg_interfaces)
++        self.pgs = [interface.sw_if_index for interface in self.pg_interfaces]
++        for i, interface in enumerate(self.pg_interfaces):
++            interface.admin_up()
++            self.rpc("sw_interface_set_mac_address",
++                     sw_if_index=interface.sw_if_index,
++                     mac_address=f"02:00:00:00:00:{i + 1:02x}")
++        self.cli("set acl-plugin use-hash-acl-matching 1")
++        self.rpc("acl_stats_intf_counters_enable", enable=1)
++
++    def tearDown(self):
++        super().tearDown()
++
++    def rpc(self, name, **kwargs):
++        reply = getattr(self.api, name)(**kwargs)
++        self.assertEqual(reply.retval, 0, (name, kwargs, reply))
++        if self.cleaning:
++            return reply
++        if name == "acl_add_replace":
++            self.acls.add(reply.acl_index)
++        elif name == "acl_interface_set_acl_list":
++            self.bound_interfaces.add(kwargs["sw_if_index"])
++        elif name == "bridge_domain_add_del_v2" and kwargs.get("is_add", 1):
++            self.bridge_domains.add(kwargs["bd_id"])
++        elif name == "sw_interface_set_l2_bridge":
++            if kwargs.get("enable", 1):
++                self.bridged_interfaces.add(kwargs["rx_sw_if_index"])
++            else:
++                self.bridged_interfaces.discard(kwargs["rx_sw_if_index"])
++        return reply
++
++    def cli(self, command):
++        return self.vapi.cli(command)
++
++    def cleanup_config(self):
++        if self.cleaned or self.vpp_dead:
++            return
++        self.cleaning = True
++        errors = []
++
++        def remove(name, **kwargs):
++            try:
++                self.rpc(name, **kwargs)
++            except Exception as error:
++                errors.append(f"{name} {kwargs}: {error}")
++
++        for interface in sorted(self.bound_interfaces):
++            remove("acl_interface_set_acl_list", sw_if_index=interface,
++                   n_input=0, count=0, acls=[])
++        for acl in sorted(self.acls, reverse=True):
++            remove("acl_del", acl_index=acl)
++        for interface in sorted(self.bridged_interfaces):
++            remove("sw_interface_set_l2_bridge", rx_sw_if_index=interface,
++                   bd_id=0, enable=0)
++        for vlan in sorted(self.bridge_domains, reverse=True):
++            remove("bridge_domain_add_del_v2", bd_id=vlan, is_add=0)
++        for interface in reversed(self.created_pg_interfaces):
++            try:
++                interface.admin_down()
++                interface.remove_vpp_config()
++            except Exception as error:
++                errors.append(f"remove {interface.name}: {error}")
++        remove("acl_stats_intf_counters_enable", enable=0)
++        self.cleaned = True
++        self.assertEqual(errors, [], "VPP configuration cleanup failed")
++
++    def bridge(self, interfaces, vlan=100):
++        if vlan not in self.bridge_domains:
++            self.rpc("bridge_domain_add_del_v2", bd_id=vlan, is_add=1,
++                     flood=1, uu_flood=1, learn=0, forward=1)
++            self.bridge_domains.add(vlan)
++        for interface in interfaces:
++            self.rpc("sw_interface_set_l2_bridge", rx_sw_if_index=interface,
++                     bd_id=vlan, enable=1)
++
++    def rule(self, dscp=0, mask=0, action=1, ipv6=False):
++        return dict(is_permit=action, src_prefix="::/0" if ipv6 else "0.0.0.0/0",
++                    dst_prefix="::/0" if ipv6 else "0.0.0.0/0", proto=0,
++                    srcport_or_icmptype_last=65535, dstport_or_icmpcode_last=65535,
++                    dscp=dscp, dscp_mask=mask)
++
++    def acl(self, rules, index=0xffffffff):
++        return self.rpc("acl_add_replace", acl_index=index, count=len(rules),
++                        r=rules, tag="dscp-regression").acl_index
++
++    def bind(self, interface, acl, ingress=True):
++        self.rpc("acl_interface_set_acl_list", sw_if_index=interface,
++                 n_input=int(ingress), count=1, acls=[acl])
++
++    def packet(self, ipv6=False, dscp=0, ecn=0, fragment=False):
++        tc = ((dscp & 0x3f) << 2) | (ecn & 0x3)
++        packet = Ether(src="02:00:00:00:10:01", dst="02:00:00:00:10:02")
++        packet /= (IPv6(src="2001:db8:1::2", dst="2001:db8:2::2", tc=tc) if ipv6
++                   else IP(src="192.0.2.2", dst="198.51.100.2", tos=tc))
++        if fragment:
++            if ipv6:
++                packet /= IPv6ExtHdrFragment(nh=17, offset=1, id=1)
++            else:
++                packet[IP].frag = 1
++                packet[IP].proto = 17
++            packet /= Raw(b"fragment payload" * 4)
++        else:
++            packet /= UDP(sport=12345, dport=23456) / Raw(b"ACL DSCP regression" * 3)
++        return packet
++
++    def transmit(self, packet, expect=1, dst_pg=1):
++        self.pg0.add_stream([packet])
++        self.pg_enable_capture(self.pg_interfaces)
++        self.pg_start()
++        destination = self.pg_interfaces[dst_pg]
++        if expect:
++            return destination.get_capture(expect, timeout=1)
++        destination.assert_nothing_captured(timeout=0.05)
++        return []
++
++    def counter(self, acl, rule):
++        return self.stats[f"/acl/{acl}/matches"][:, rule].sum_packets()
++
++    def test_exact_ecn_fragments_hash_and_linear(self):
++        """Exact DSCP 51/9, ECN ignore, fragments, hash and linear paths."""
++        self.bridge(self.pgs[:2])
++        for ipv6 in (False, True):
++            for dscp in (51, 9):
++                other = 9 if dscp == 51 else 51
++                acl = self.acl([self.rule(dscp, 0x3f, ipv6=ipv6),
++                                self.rule(action=0, ipv6=ipv6)])
++                self.bind(self.pgs[0], acl)
++                for hashed in (1, 0):
++                    self.cli(f"set acl-plugin use-hash-acl-matching {hashed}")
++                    self.transmit(self.packet(ipv6, dscp=dscp))
++                    self.transmit(self.packet(ipv6, dscp=dscp, ecn=3))
++                    self.transmit(self.packet(ipv6, dscp=dscp, fragment=True))
++                    self.transmit(self.packet(ipv6, dscp=other), expect=0)
++                self.assertEqual(self.counter(acl, 0), 6)
++                self.assertEqual(self.counter(acl, 1), 2)
++
++    def test_partial_mask_and_wildcard(self):
++        """Partial DSCP masks match the specified bits; mask 0 is any DSCP."""
++        self.bridge(self.pgs[:2])
++        for ipv6 in (False, True):
++            acl = self.acl([self.rule(0x33, 0x30, ipv6=ipv6),
++                            self.rule(action=0, ipv6=ipv6)])
++            self.bind(self.pgs[0], acl)
++            self.transmit(self.packet(ipv6, dscp=0x33))
++            self.transmit(self.packet(ipv6, dscp=0x3f))
++            self.transmit(self.packet(ipv6, dscp=0x20), expect=0)
++            self.assertEqual(self.counter(acl, 0), 2)
++            self.assertEqual(self.counter(acl, 1), 1)
++            acl = self.acl([self.rule(51, 0, ipv6=ipv6),
++                            self.rule(action=0, ipv6=ipv6)], index=acl)
++            self.transmit(self.packet(ipv6, dscp=0))
++            self.transmit(self.packet(ipv6, dscp=51))
++            self.assertEqual(self.counter(acl, 0), 2)
++            self.assertEqual(self.counter(acl, 1), 0)
++
++    def test_api_dump_reject_and_reflect_conflicts_are_atomic(self):
++        """API dump preserves DSCP fields; conflicts preserve old policy."""
++        reply = self.api.acl_add_replace(acl_index=0xffffffff, count=1,
++                                         r=[self.rule(51, 0x3f, action=2)])
++        self.assertLess(reply.retval, 0)
++        dscp = self.acl([self.rule(51, 0x3f)])
++        reflect = self.acl([self.rule(action=2)])
++        self.bind(self.pgs[0], reflect)
++        reply = self.api.acl_interface_set_acl_list(sw_if_index=self.pgs[0],
++                                                    n_input=2, count=2,
++                                                    acls=[reflect, dscp])
++        self.assertLess(reply.retval, 0)
++        binding = self.api.acl_interface_list_dump(sw_if_index=self.pgs[0])[0]
++        self.assertEqual(list(binding.acls), [reflect])
++        wildcard = self.acl([self.rule()])
++        self.rpc("acl_interface_set_acl_list", sw_if_index=self.pgs[0],
++                 n_input=2, count=2, acls=[reflect, wildcard])
++        reply = self.api.acl_add_replace(acl_index=wildcard, count=1,
++                                         r=[self.rule(51, 0x3f)])
++        self.assertLess(reply.retval, 0)
++        self.assertEqual(self.api.acl_dump(acl_index=wildcard)[0].r[0].dscp_mask, 0)
++        details = self.api.acl_dump(acl_index=dscp)[0].r[0]
++        self.assertEqual((details.dscp, details.dscp_mask), (51, 0x3f))
++        for value, mask in ((64, 0x3f), (51, 64)):
++            reply = self.api.acl_add_replace(acl_index=dscp, count=1,
++                                             r=[self.rule(value, mask)])
++            self.assertLess(reply.retval, 0)
++
++    def test_old_reflect_session_cannot_bypass_new_dscp_rule(self):
++        """A cached session cannot bypass a subsequently added DSCP rule."""
++        self.bridge(self.pgs[:2])
++        acl = self.acl([self.rule(action=2)])
++        self.bind(self.pgs[0], acl)
++        self.transmit(self.packet(dscp=51))
++        sessions = self.cli("show acl-plugin sessions")
++        self.assertRegex(sessions, r"Sessions total: add\s+1 - del\s+0 =\s+1")
++        self.assertRegex(sessions, r"Sessions active: add\s+1 - deact\s+0 =\s+1")
++        self.acl([self.rule(51, 0x3f, action=0), self.rule()], index=acl)
++        self.transmit(self.packet(dscp=51), expect=0)
++        self.assertEqual(self.counter(acl, 0), 1)
++
++
++if __name__ == "__main__":
++    unittest.main(testRunner=VppTestRunner)

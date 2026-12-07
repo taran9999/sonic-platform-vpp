@@ -128,3 +128,5 @@
 0028-sflow-switch-wide-drop-monitoring-for-sonic.patch
 # Publish the front-panel TAP after its cold-start MTU and admin state are set.
 0029-linux-cp-publish-initially-down-taps-after-setup.patch
+# 30. acl: masked DSCP match on IPv4 TOS / IPv6 Traffic Class.
+0030-acl-match-dscp.patch
